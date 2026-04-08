@@ -11,12 +11,12 @@
   "background": { "service_worker": "src/service_worker.js" },
   "action": { "default_popup": "popup/popup.html" },
   "options_page": "options/options.html",
-"content_scripts": [
-  {
-    "matches": ["https://www.linkedin.com/in/*"],
-    "js": ["src/heuristics.js", "src/content.js"],
-    "css": ["src/inject.css"],
-    "run_at": "document_idle"
-  }
-]
+  "content_scripts": [
+    {
+      "matches": ["https://www.linkedin.com/in/*"],
+      "js": ["src/heuristics.js", "src/content.js"],
+      "css": ["src/inject.css"],
+      "run_at": "document_idle"
+    }
+  ]
 }

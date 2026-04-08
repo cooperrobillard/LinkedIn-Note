@@ -1,314 +1,353 @@
+const CONTENT_LOG_PREFIX = "[LN]";
+const ROUTE_CHECK_INTERVAL_MS = 800;
+const GENERATION_TIMEOUT_MS = 4000;
+const COPY_FEEDBACK_RESET_MS = 1200;
+const GENERATE_NOTE_MESSAGE = "GENERATE_CONNECTION_NOTE";
+
 const PROFILE_PATH_RE = /^\/in\/[^/]+\/?$/i;
 const PROFILE_URL_RE = /^https:\/\/(www\.)?linkedin\.com\/in\//i;
 
-const SHOULD_RUN =
-  window.top === window &&
-  PROFILE_URL_RE.test(location.href) &&
-  PROFILE_PATH_RE.test(location.pathname);
+const UI_IDS = {
+  chip: "cooper-note-chip",
+  panel: "cooper-note-panel",
+  draft: "cooper-draft",
+  generateButton: "cooper-generate",
+  copyButton: "cooper-copy"
+};
 
-if (!SHOULD_RUN) {
-  const reason = window.top !== window
-    ? "iframe"
-    : !PROFILE_URL_RE.test(location.href)
-      ? "non-profile"
-      : "subpath";
-  console.debug("[LN] skip:", reason, location.href);
-} else {
-  (function main() {
-    let booting = false;
-    let bootedPath = "";
-    let lastSkipPath = "";
+const PANEL_STATE = {
+  idle: "idle",
+  loading: "loading",
+  ready: "ready",
+  error: "error"
+};
 
-    async function initLinkedInNote() {
-      if (document.getElementById("cooper-note-chip")) return;
-      console.log("[LN] boot", location.href);
+const PANEL_COPY_LABELS = {
+  default: "Copy",
+  success: "Copied",
+  error: "Copy failed"
+};
 
-      const chip = document.createElement("div");
-      chip.id = "cooper-note-chip";
-      chip.textContent = "Note";
-      Object.assign(chip.style, {
-        position: "fixed",
-        right: "16px",
-        bottom: "16px",
-        zIndex: "2147483647",
-        background: "#0a66c2",
-        color: "#fff",
-        borderRadius: "999px",
-        padding: "8px 12px",
-        font: "500 13px/1 system-ui, -apple-system, Segoe UI, Roboto, Arial",
-        cursor: "pointer",
-        boxShadow: "0 2px 8px rgba(0,0,0,.15)"
-      });
-      document.body.appendChild(chip);
+const PANEL_MESSAGES = {
+  loading: "Generating a connection note...",
+  extractionError: "Couldn't read enough visible profile info to write a note yet. Try scrolling a bit and generating again.",
+  generationError: "Couldn't generate a note right now. Try again."
+};
 
-      const panel = document.createElement("div");
-      panel.id = "cooper-note-panel";
-      panel.style.cssText = `
-        position: fixed; right: 16px; bottom: 56px; width: 380px; max-width: calc(100vw - 32px);
-        background:#fff; color:#111; border:1px solid #e5e7eb; border-radius:12px; padding:12px;
-        box-shadow:0 12px 28px rgba(0,0,0,.18); z-index:2147483647; display:none;
-      `;
-      panel.innerHTML = `
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-          <strong>Connection note</strong>
-          <button class="cooper-btn" id="cooper-close" style="border:1px solid #d1d5db;border-radius:8px;padding:4px 8px;background:#fff;cursor:pointer">×</button>
-        </div>
+function logDebug(label, ...args) {
+  console.debug(`${CONTENT_LOG_PREFIX}[${label}]`, ...args);
+}
 
-        <label style="display:block; font-size:12px; color:#6b7280; margin:8px 0 4px;">
-          Optional guidance (persists): e.g., “BC alumni connection” or “congrats on awards if present”
-        </label>
-        <input id="cooper-guidance" type="text" placeholder="Any extra instructions you want the note to follow…" style="width:100%; padding:8px; border:1px solid #d1d5db; border-radius:8px; margin-bottom:8px;">
+function logInfo(label, ...args) {
+  console.log(`${CONTENT_LOG_PREFIX}[${label}]`, ...args);
+}
 
-        <textarea id="cooper-draft" placeholder="Draft will appear here..." style="width:100%;min-height:100px;resize:vertical;border:1px solid #d1d5db;border-radius:8px;padding:8px;font:13px/1.4 system-ui"></textarea>
+function logWarn(label, ...args) {
+  console.warn(`${CONTENT_LOG_PREFIX}[${label}]`, ...args);
+}
 
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;">
-          <div id="cooper-count" style="font-size:12px;color:#6b7280;">0 / 200</div>
-          <div id="cooper-note-actions" style="display:flex; gap:6px; flex-wrap:wrap;">
-            <button class="cooper-btn" id="cooper-generate" style="border:1px solid #d1d5db;border-radius:8px;padding:6px 10px;background:#fff;cursor:pointer">Generate</button>
-            <button class="cooper-btn" id="cooper-informal" style="border:1px solid #d1d5db;border-radius:8px;padding:6px 10px;background:#fff;cursor:pointer">Make more informal</button>
-            <button class="cooper-btn primary" id="cooper-copy" style="border:1px solid #0a66c2;border-radius:8px;padding:6px 10px;background:#0a66c2;color:#fff;cursor:pointer">Copy</button>
-          </div>
-        </div>
-      `;
-      document.body.appendChild(panel);
+function logError(label, ...args) {
+  console.error(`${CONTENT_LOG_PREFIX}[${label}]`, ...args);
+}
 
-      const draftEl     = panel.querySelector("#cooper-draft");
-      const countEl     = panel.querySelector("#cooper-count");
-      const closeBtn    = panel.querySelector("#cooper-close");
-      const genBtn      = panel.querySelector("#cooper-generate");
-      const informalBtn = panel.querySelector("#cooper-informal");
-      const copyBtn     = panel.querySelector("#cooper-copy");
-      const guidanceEl  = panel.querySelector("#cooper-guidance");
+function isProfileRoute(url = location.href, pathname = location.pathname) {
+  return PROFILE_URL_RE.test(url) && PROFILE_PATH_RE.test(pathname);
+}
 
-      chrome.storage.sync.get({ userGuidance: "" }, ({ userGuidance }) => {
-        guidanceEl.value = userGuidance || "";
-      });
+function getSkipReason() {
+  if (window.top !== window) return "iframe";
+  if (!PROFILE_URL_RE.test(location.href)) return "non-profile";
+  return "subpath";
+}
 
-      let gTimer = null;
-      guidanceEl.addEventListener("input", () => {
-        clearTimeout(gTimer);
-        gTimer = setTimeout(() => {
-          chrome.storage.sync.set({ userGuidance: guidanceEl.value.trim() });
-        }, 300);
-      });
+function canGenerateFromProfile(profile) {
+  if (typeof window.hasGenerationContext === "function") {
+    return window.hasGenerationContext(profile);
+  }
 
-      let variants = [];
-      let idx = 0;
-      let busy = false;
-      let pending = false;
-      let informalityLevel = 7;
+  return Boolean(
+    profile?.headline ||
+    profile?.heroText ||
+    profile?.aboutText ||
+    profile?.currentExperienceText
+  );
+}
 
-      const updateCount = () => {
-        const len = draftEl.value.trim().length;
-        const indicator = variants.length > 1 ? `  •  [${idx + 1}/${variants.length}]` : "";
-        countEl.textContent = `${len} / 200${indicator}`;
-        countEl.style.color = len > 200 ? "#dc2626" : "#6b7280";
-      };
+function buildGenerationPayload(profile = {}) {
+  return {
+    name: profile.name || "",
+    firstName: profile.firstName || "",
+    headline: profile.headline || "",
+    heroText: profile.heroText || "",
+    aboutText: profile.aboutText || "",
+    currentExperienceText: profile.currentExperienceText || "",
+    educationText: profile.educationText || ""
+  };
+}
 
-      const updateInformalButton = () => {
-        if (!informalBtn) return;
-        informalBtn.title = `Current informality: ${informalityLevel}/10`;
-      };
-      updateInformalButton();
-
-      function showVariant(i) {
-        if (!variants.length) return;
-        idx = (i + variants.length) % variants.length;
-        draftEl.value = variants[idx];
-        updateCount();
-      }
-
-      async function copyTextToClipboard(text, onDone) {
-        try {
-          await navigator.clipboard.writeText(text);
-          onDone?.(true);
-        } catch {
-          try {
-            const ta = document.createElement("textarea");
-            ta.value = text;
-            ta.style.position = "fixed";
-            ta.style.opacity = "0";
-            document.body.appendChild(ta);
-            ta.select();
-            document.execCommand("copy");
-            document.body.removeChild(ta);
-            onDone?.(true);
-          } catch (e2) {
-            onDone?.(false, e2);
-          }
-        }
-      }
-
-      async function doGenerate() {
-        if (busy) {
-          pending = true;
-          return;
-        }
-      busy = true;
-      try {
-        await new Promise(res => setTimeout(res, 500));
-        if (typeof window.ensureRenderedSections === "function") {
-          try { await window.ensureRenderedSections(); } catch {}
-        }
-        const x = await window.extractProfileSmart();
-        const profileSummary = window.buildProfileSummary ? window.buildProfileSummary(x) : "";
-        const companyName = x.company || x.school || "your team";
-        const firstName = window.extractFirstName ? window.extractFirstName(x.name) : ((x.name || "").split(/\s+/)[0] || "");
-
-        if (!x.role && !x.company && !x.headline) {
-          await new Promise(res => setTimeout(res, 800));
-          try {
-            const retry = await window.extractProfileSmart();
-            if (retry && (retry.role || retry.company || retry.headline)) {
-              Object.assign(x, retry);
-            }
-          } catch (retryErr) {
-            console.warn("[LN] retry extract failed", retryErr);
-          }
-        }
-
-        console.log("[LN][send]", {
-          name: x.name,
-          first: firstName,
-          company: companyName,
-          detailHint: x.detailHint,
-          profileSummary: profileSummary.slice(0, 240),
-          informalityLevel
-        });
-
-        const resp = await Promise.race([
-          chrome.runtime.sendMessage({
-            type: "GENERATE_NOTE_LLM",
-            payload: {
-              name: x.name || "",
-              firstName,
-              company: companyName,
-              profileSummary,
-              detailHint: x.detailHint || "",
-              informalityLevel,
-              userGuidance: guidanceEl.value.trim()
-            }
-          }),
-          new Promise(resolve => setTimeout(() => resolve({ error: "TIMEOUT" }), 15000))
-        ]);
-
-        if (resp?.error === "TIMEOUT") {
-          variants = ["(timeout generating note)"];
-        } else if (resp?.variants?.length) {
-          variants = resp.variants;
-        } else if (resp?.error) {
-          variants = [`Error: ${resp.error}${resp.status ? " ("+resp.status+")" : ""}`];
-        } else {
-          variants = ["(no draft)"];
-        }
-
-          showVariant(0);
-        } finally {
-          busy = false;
-          if (pending) {
-            pending = false;
-            setTimeout(() => doGenerate(), 0);
-          }
-        }
-      }
-
-      draftEl.addEventListener("input", updateCount);
-
-      chip.addEventListener("click", () => {
-        const opening = panel.style.display !== "block";
-        panel.style.display = opening ? "block" : "none";
-        if (opening && !variants.length && !busy) {
-          doGenerate();
-        }
-        updateCount();
-      });
-
-      closeBtn.addEventListener("click", () => {
-        panel.style.display = "none";
-      });
-
-      genBtn.addEventListener("click", () => doGenerate());
-
-      copyBtn.addEventListener("click", async () => {
-        const text = draftEl.value.trim();
-        copyBtn.disabled = true;
-        await copyTextToClipboard(text, (ok) => {
-          copyBtn.textContent = ok ? "Copied!" : "Copy failed";
-          setTimeout(() => {
-            copyBtn.textContent = "Copy";
-            copyBtn.disabled = false;
-          }, 1200);
-        });
-      });
-
-      informalBtn?.addEventListener("click", () => {
-        informalityLevel = Math.min(10, informalityLevel + 1);
-        updateInformalButton();
-        doGenerate();
-      });
-
-      window.__LN_note_doGenerate = doGenerate;
-      window.__LN_note_resetInformality = () => {
-        informalityLevel = 7;
-        updateInformalButton();
-      };
-      await doGenerate();
+async function copyTextToClipboard(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    try {
+      const fallbackTextarea = document.createElement("textarea");
+      fallbackTextarea.value = text;
+      fallbackTextarea.style.position = "fixed";
+      fallbackTextarea.style.opacity = "0";
+      document.body.appendChild(fallbackTextarea);
+      fallbackTextarea.select();
+      document.execCommand("copy");
+      document.body.removeChild(fallbackTextarea);
+      return true;
+    } catch {
+      return false;
     }
+  }
+}
+
+async function extractProfileForGeneration() {
+  let profile = await window.extractProfileSmart();
+
+  if (!canGenerateFromProfile(profile) && typeof window.ensureProfileSectionsReady === "function") {
+    try {
+      await window.ensureProfileSectionsReady();
+    } catch (error) {
+      logWarn("extract", "section ensure failed", error);
+    }
+
+    profile = await window.extractProfileSmart();
+  }
+
+  return canGenerateFromProfile(profile) ? profile : null;
+}
+
+async function requestGeneratedNote(payload) {
+  return Promise.race([
+    chrome.runtime.sendMessage({
+      type: GENERATE_NOTE_MESSAGE,
+      payload
+    }),
+    new Promise((resolve) => setTimeout(() => resolve({ error: "TIMEOUT" }), GENERATION_TIMEOUT_MS))
+  ]);
+}
+
+function createChipButton() {
+  const chip = document.createElement("button");
+  chip.id = UI_IDS.chip;
+  chip.type = "button";
+  chip.textContent = "Note";
+  chip.setAttribute("aria-expanded", "false");
+  return chip;
+}
+
+function createPanelElement() {
+  const panel = document.createElement("section");
+  panel.id = UI_IDS.panel;
+  panel.hidden = true;
+  panel.dataset.state = PANEL_STATE.idle;
+  panel.innerHTML = `
+    <div class="cooper-note-panel__header">
+      <strong>Connection note</strong>
+    </div>
+
+    <textarea
+      id="${UI_IDS.draft}"
+      readonly
+      aria-label="Generated connection note"
+      placeholder="Generate a note for this profile."
+    ></textarea>
+
+    <div id="cooper-note-actions">
+      <button class="cooper-btn primary" id="${UI_IDS.generateButton}" type="button">Generate</button>
+      <button class="cooper-btn" id="${UI_IDS.copyButton}" type="button" disabled>${PANEL_COPY_LABELS.default}</button>
+    </div>
+  `;
+
+  return panel;
+}
+
+function removeMountedUi() {
+  document.getElementById(UI_IDS.chip)?.remove();
+  document.getElementById(UI_IDS.panel)?.remove();
+}
+
+function createNotePanelController() {
+  removeMountedUi();
+
+  const chip = createChipButton();
+  const panel = createPanelElement();
+  document.body.appendChild(chip);
+  document.body.appendChild(panel);
+
+  const draftEl = panel.querySelector(`#${UI_IDS.draft}`);
+  const generateButton = panel.querySelector(`#${UI_IDS.generateButton}`);
+  const copyButton = panel.querySelector(`#${UI_IDS.copyButton}`);
+
+  let currentNote = "";
+  let isGenerating = false;
+  let hasQueuedGeneration = false;
+
+  function setPanelState(state, text = "") {
+    panel.dataset.state = state;
+    draftEl.value = text;
+    currentNote = state === PANEL_STATE.ready ? text : "";
+    generateButton.disabled = state === PANEL_STATE.loading;
+    generateButton.textContent = state === PANEL_STATE.loading ? "Generating..." : "Generate";
+    copyButton.disabled = !currentNote;
+  }
+
+  function reset() {
+    setPanelState(PANEL_STATE.idle);
+    copyButton.textContent = PANEL_COPY_LABELS.default;
+  }
+
+  async function generate() {
+    if (isGenerating) {
+      hasQueuedGeneration = true;
+      return;
+    }
+
+    isGenerating = true;
+    setPanelState(PANEL_STATE.loading, PANEL_MESSAGES.loading);
+
+    try {
+      const profile = await extractProfileForGeneration();
+      if (!profile) {
+        setPanelState(PANEL_STATE.error, PANEL_MESSAGES.extractionError);
+        return;
+      }
+
+      const payload = buildGenerationPayload(profile);
+      logInfo("payload", payload);
+
+      const response = await requestGeneratedNote(payload);
+      if (response?.note) {
+        setPanelState(PANEL_STATE.ready, response.note);
+        return;
+      }
+
+      setPanelState(PANEL_STATE.error, response?.message || PANEL_MESSAGES.generationError);
+    } catch (error) {
+      logError("generate", error);
+      setPanelState(PANEL_STATE.error, PANEL_MESSAGES.generationError);
+    } finally {
+      isGenerating = false;
+
+      if (hasQueuedGeneration) {
+        hasQueuedGeneration = false;
+        setTimeout(() => generate(), 0);
+      }
+    }
+  }
+
+  async function handleCopy() {
+    const note = currentNote.trim();
+    if (!note) return;
+
+    copyButton.disabled = true;
+    const copied = await copyTextToClipboard(note);
+    copyButton.textContent = copied ? PANEL_COPY_LABELS.success : PANEL_COPY_LABELS.error;
+
+    setTimeout(() => {
+      copyButton.textContent = PANEL_COPY_LABELS.default;
+      copyButton.disabled = !currentNote;
+    }, COPY_FEEDBACK_RESET_MS);
+  }
+
+  function togglePanel() {
+    const shouldOpen = panel.hidden;
+    panel.hidden = !shouldOpen;
+    chip.setAttribute("aria-expanded", String(shouldOpen));
+    chip.classList.toggle("is-open", shouldOpen);
+
+    if (shouldOpen && !currentNote && !isGenerating) {
+      generate();
+    }
+  }
+
+  chip.addEventListener("click", togglePanel);
+  generateButton.addEventListener("click", generate);
+  copyButton.addEventListener("click", handleCopy);
+
+  reset();
+
+  return {
+    destroy() {
+      chip.remove();
+      panel.remove();
+    },
+    generate,
+    isOpen() {
+      return !panel.hidden;
+    },
+    reset
+  };
+}
+
+if (window.top !== window || !isProfileRoute()) {
+  logDebug("skip", getSkipReason(), location.href);
+} else {
+  (function bootContentScript() {
+    let panelController = null;
+    let isBooting = false;
+    let mountedPathname = "";
+    let lastSkippedPathname = "";
 
     function teardown() {
-      document.getElementById("cooper-note-chip")?.remove();
-      document.getElementById("cooper-note-panel")?.remove();
-      delete window.__LN_note_doGenerate;
-      delete window.__LN_note_resetInformality;
+      panelController?.destroy();
+      panelController = null;
+      removeMountedUi();
     }
 
-    async function initLinkedInNoteOnce() {
-      if (booting) return;
-      if (document.getElementById("cooper-note-chip")) {
-        if (bootedPath !== location.pathname) {
-          window.__LN_note_resetInformality?.();
-          bootedPath = location.pathname;
-          if (typeof window.__LN_note_doGenerate === "function") {
-            await window.__LN_note_doGenerate();
+    async function mountPanel() {
+      if (isBooting) return;
+
+      if (panelController) {
+        if (mountedPathname !== location.pathname) {
+          panelController.reset();
+          mountedPathname = location.pathname;
+
+          if (panelController.isOpen()) {
+            await panelController.generate();
           }
-          return;
         }
-        bootedPath = location.pathname;
+
         return;
       }
-      booting = true;
+
+      isBooting = true;
+
       try {
-        await initLinkedInNote();
-        bootedPath = location.pathname;
-      } catch (err) {
-        console.error("[LN] init failed", err);
+        logInfo("boot", location.href);
+        panelController = createNotePanelController();
+        mountedPathname = location.pathname;
+      } catch (error) {
+        logError("init", error);
       } finally {
-        booting = false;
+        isBooting = false;
       }
     }
 
-    async function ensureForRoute() {
-      if (!PROFILE_PATH_RE.test(location.pathname)) {
-        if (document.getElementById("cooper-note-chip")) {
+    async function ensureForCurrentRoute() {
+      if (!isProfileRoute()) {
+        if (panelController || document.getElementById(UI_IDS.chip)) {
           teardown();
         }
-        bootedPath = "";
-        if (lastSkipPath !== location.pathname) {
-          console.debug("[LN] skip subpath:", location.pathname);
-          lastSkipPath = location.pathname;
+
+        mountedPathname = "";
+        if (lastSkippedPathname !== location.pathname) {
+          logDebug("skip", "subpath", location.pathname);
+          lastSkippedPathname = location.pathname;
         }
         return;
       }
-      lastSkipPath = "";
 
-      if (bootedPath === location.pathname && document.getElementById("cooper-note-chip")) {
-        return;
-      }
-
-      await initLinkedInNoteOnce();
+      lastSkippedPathname = "";
+      await mountPanel();
     }
 
-    ensureForRoute();
-    setInterval(ensureForRoute, 800);
+    ensureForCurrentRoute();
+    setInterval(ensureForCurrentRoute, ROUTE_CHECK_INTERVAL_MS);
   })();
 }

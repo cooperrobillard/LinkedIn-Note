@@ -1,416 +1,412 @@
-// src/service_worker.js
-console.log("[LN] service worker loaded");
+const LOG_PREFIX = "[LN]";
+const OPENAI_API_BASE = "https://api.openai.com/v1";
+const OPENAI_MODEL = "gpt-4o-mini";
+const DEFAULT_INTRO = "Hi, I'm Cooper, Boston College ’27, Engineering.";
+const MAX_NOTE_LENGTH = 220;
+const MAX_RESPONSE_TOKENS = 90;
+const RATE_LIMIT_WINDOW_MS = 250;
+const RATE_LIMIT_RETRY_MS = 400;
 
-// --- Helpers ---
-function detectFocus(userGuidance="") {
-  const g = (userGuidance || "").toLowerCase();
-  if (/educat|school|university|college|degree|alum/i.test(g)) return "education";
-  if (/activit|post|recent|announcement/i.test(g)) return "activity";
-  if (/experien|project|bullet|launched|shipped|built|role\b/i.test(g)) return "experience";
-  if (/skill|stack|tech|tools?/i.test(g)) return "skills";
-  return "auto";
+const STORAGE_DEFAULTS = {
+  apiKey: "",
+  defaultIntro: ""
+};
+
+let lastRequestAt = 0;
+
+console.log(`${LOG_PREFIX} service worker loaded`);
+
+function logInfo(label, ...args) {
+  console.log(`${LOG_PREFIX}[${label}]`, ...args);
 }
 
-function buildMessages({
-  identityLine, company, includeCompany, companyInterestTemplate,
-  tone, profileSummary, name, firstName, userGuidance, detailHint, informalityLevel = 7
-}) {
-  const toneLine = ({
-    friendly: "Tone: friendly, conversational, use contractions.",
-    neutral: "Tone: clear, natural, use contractions.",
-    formal: "Tone: concise and professional (still warm)."
-  })[tone] || "Tone: clear, natural, use contractions.";
+function logError(label, ...args) {
+  console.error(`${LOG_PREFIX}[${label}]`, ...args);
+}
 
-  const companyLine = includeCompany && company
-    ? companyInterestTemplate.replace("{{company}}", company)
-    : "";
+function cleanText(value = "") {
+  return String(value || "")
+    .replace(/\u00A0/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
 
-  const system = [
-    "You write short LinkedIn connection notes for a student.",
-    "One sentence, 120–200 characters.",
-    "No emojis, no links, no meeting ask.",
-    "Reference EXACTLY ONE concrete detail from the profile summary.",
-    toneLine,
-    `Body informality target (1=formal, 10=casual): ${informalityLevel}/10. Write a single sentence body that feels natural at this level, with correct grammar and punctuation.`,
-    `Identity line: ${identityLine}. Do NOT repeat or paraphrase it.`,
-    userGuidance ? `User guidance (must consider): ${userGuidance}` : "",
-    detailHint ? `Detail hint (prefer referencing this): ${detailHint}` : "",
-    companyLine ? `Company interest line to weave in if natural: ${companyLine}` : ""
-  ].filter(Boolean).join("\n");
+function cleanBlockText(value = "") {
+  const seen = new Set();
+  const lines = String(value || "")
+    .replace(/\u00A0/g, " ")
+    .split(/\n+/)
+    .map((line) => cleanText(line))
+    .filter(Boolean)
+    .filter((line) => {
+      const key = line.toLowerCase();
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
 
-  const user = JSON.stringify({
-    targetName: name || "",
-    firstName: firstName || "",
-    company: company || "",
-    includeLine: companyLine,
-    profileSummary,
-    identityLine,
-    informalityLevel
+  return lines.join("\n");
+}
+
+function blockLines(value = "") {
+  return cleanBlockText(value)
+    .split(/\n+/)
+    .map((line) => cleanText(line))
+    .filter(Boolean);
+}
+
+function escapeRegExp(value = "") {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function normalizeIntro(intro = "") {
+  const fallbackIntro = DEFAULT_INTRO.replace(/[.!?]+$/g, "");
+  const baseIntro = cleanText(intro || DEFAULT_INTRO).replace(/[.!?]+$/g, "").trim() || fallbackIntro;
+  return `${baseIntro}.`;
+}
+
+function clampNote(value = "", max = MAX_NOTE_LENGTH) {
+  let text = cleanText(value);
+  if (!text) return "";
+  if (!/[.!?]$/.test(text)) text += ".";
+  if (text.length <= max) return text;
+
+  let trimmed = text.slice(0, max);
+  const cutIndex = Math.max(trimmed.lastIndexOf(". "), trimmed.lastIndexOf(" "), trimmed.lastIndexOf(", "));
+  if (cutIndex > Math.floor(max * 0.7)) trimmed = trimmed.slice(0, cutIndex);
+  trimmed = trimmed.replace(/[,:;.!?\s-]+$/g, "").trim();
+  return `${trimmed}.`;
+}
+
+function stripTrailingPunctuation(value = "") {
+  return cleanText(value).replace(/[.!?]+$/g, "").trim();
+}
+
+function stripWrappingQuotes(value = "") {
+  return value.replace(/^[`"'“”]+|[`"'“”]+$/g, "");
+}
+
+function stripLeadingLabel(value = "") {
+  return value.replace(/^\s*(connection note|note)\s*:\s*/i, "");
+}
+
+function stripLeadingGreeting(value = "") {
+  return value.replace(/^\s*(hi|hello|hey)\s+[^,]+,\s*/i, "");
+}
+
+function dedupePhrases(value = "") {
+  return cleanText(value)
+    .replace(/\b(connect)\b.*\b\1\b/gi, "$1")
+    .replace(/\s+([,.;!?])/g, "$1")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+function normalizeGeneratedNote(raw = "", defaultIntro = "") {
+  const intro = normalizeIntro(defaultIntro);
+  const introStem = intro.replace(/[.!?]+$/g, "");
+  const introPatterns = [
+    new RegExp(`^${escapeRegExp(intro)}\\s*`, "i"),
+    new RegExp(`^${escapeRegExp(introStem)}[.!?]?\\s*`, "i")
+  ];
+
+  let body = cleanText(stripLeadingGreeting(stripLeadingLabel(stripWrappingQuotes(raw))));
+  for (const pattern of introPatterns) {
+    body = body.replace(pattern, "").trim();
+  }
+
+  if (body) body = body.replace(/^[a-z]/, (match) => match.toUpperCase());
+
+  const note = body ? `${intro} ${body}` : intro;
+  return clampNote(dedupePhrases(note));
+}
+
+function shortField(value = "", max = 160) {
+  return cleanText(value).slice(0, max);
+}
+
+function shortBlock(value = "", max = 420) {
+  const text = cleanBlockText(value);
+  if (!text) return "";
+  if (text.length <= max) return text;
+
+  let trimmed = text.slice(0, max);
+  const cutIndex = Math.max(trimmed.lastIndexOf("\n"), trimmed.lastIndexOf(". "), trimmed.lastIndexOf(" "));
+  if (cutIndex > Math.floor(max * 0.6)) trimmed = trimmed.slice(0, cutIndex);
+  return `${trimmed.trim()}…`;
+}
+
+function looksLikeMetaLine(line = "") {
+  return /\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec|present|\d{4}|\d+\s*(?:yr|yrs?|year|years|mo|mos|month|months|wk|wks|week|weeks)|full[-\s]?time|part[-\s]?time|contract|internship|remote|hybrid)\b/i.test(line);
+}
+
+function normalizeMentionCandidate(line = "", max = 100) {
+  let text = stripTrailingPunctuation(line)
+    .replace(/^[•·\-]\s*/, "")
+    .replace(/\s+[|•·]\s+/g, " ")
+    .trim();
+
+  if (!text || text.length < 4) return "";
+
+  if (text.length > max) {
+    let trimmed = text.slice(0, max);
+    const cutIndex = Math.max(trimmed.lastIndexOf(", "), trimmed.lastIndexOf(" "), trimmed.lastIndexOf(" at "));
+    if (cutIndex > Math.floor(max * 0.6)) trimmed = trimmed.slice(0, cutIndex);
+    text = trimmed.trim();
+  }
+
+  return text;
+}
+
+function pickBestLine(block = "", { exclude = [] } = {}) {
+  const excluded = new Set(exclude.map((value) => cleanText(value).toLowerCase()).filter(Boolean));
+  const candidates = blockLines(block)
+    .map((line) => normalizeMentionCandidate(line))
+    .filter(Boolean)
+    .filter((line) => !excluded.has(line.toLowerCase()));
+
+  candidates.sort((left, right) => {
+    const leftScore = (looksLikeMetaLine(left) ? 0 : 4) + (left.length >= 10 ? 2 : 0) + (left.length <= 90 ? 1 : 0);
+    const rightScore = (looksLikeMetaLine(right) ? 0 : 4) + (right.length >= 10 ? 2 : 0) + (right.length <= 90 ? 1 : 0);
+    return rightScore - leftScore;
   });
 
-  return { system, user };
+  return candidates[0] || "";
 }
 
-function preferByGuidance(variants, focus, profileSummary) {
-  if (!variants?.length) return variants || [];
-  const sum = (profileSummary || "").toLowerCase();
-  const tokens = {
-    education: (sum.match(/school:\s*([^|]+)/i)?.[1] || "") + " " + (sum.match(/degree:\s*([^|]+)/i)?.[1] || ""),
-    activity:  (sum.match(/recent activity[^:]*:\s*([^|]+)/i)?.[1] || ""),
-    experience:(sum.match(/experience bullet[^:]*:\s*([^|]+)/i)?.[1] || "") + " " + (sum.match(/role:\s*([^|]+)/i)?.[1] || ""),
-    skills:    (sum.match(/skills:\s*([^|]+)/i)?.[1] || "")
-  }[focus] || "";
+function pickContextSignal(payload = {}) {
+  const headline = normalizeMentionCandidate(payload.headline, 110);
+  const currentExperience = pickBestLine(payload.currentExperienceText, { exclude: [headline] });
+  const about = pickBestLine(payload.aboutText, { exclude: [headline, currentExperience] });
+  const hero = pickBestLine(payload.heroText, {
+    exclude: [headline, currentExperience, about, payload.name]
+  });
+  const education = pickBestLine(payload.educationText, {
+    exclude: [headline, currentExperience, about, hero]
+  });
 
-  if (!tokens.trim()) return variants;
+  if (currentExperience) return { kind: "experience", text: currentExperience };
+  if (about) return { kind: "about", text: about };
+  if (headline) return { kind: "headline", text: headline };
+  if (hero) return { kind: "hero", text: hero };
+  if (education) return { kind: "education", text: education };
+  return { kind: "", text: "" };
+}
 
-  const kw = tokens.toLowerCase().split(/[,\s]+/).filter(s => s.length > 2).slice(0, 6);
-  const score = (v) => {
-    const lc = v.toLowerCase();
-    return kw.reduce((acc, w) => acc + (lc.includes(w) ? 1 : 0), 0);
+function buildFallbackNote(defaultIntro = "", payload = {}) {
+  const intro = normalizeIntro(defaultIntro);
+  const signal = pickContextSignal(payload);
+
+  if (!signal.text) {
+    return clampNote(`${intro} Wanted to connect.`);
+  }
+
+  if (signal.kind === "headline") {
+    return clampNote(`${intro} I was interested to see your background in ${signal.text} and wanted to connect.`);
+  }
+
+  if (/\bon\b/i.test(signal.text) && signal.text.length <= 100) {
+    return clampNote(`${intro} Saw your work on ${signal.text} and wanted to connect.`);
+  }
+
+  if (/\b(?:at|@)\b/i.test(signal.text)) {
+    return clampNote(`${intro} Saw your work as ${signal.text} and wanted to connect.`);
+  }
+
+  return clampNote(`${intro} Saw your work around ${signal.text} and wanted to connect.`);
+}
+
+function buildPromptMessages({ defaultIntro, payload }) {
+  const intro = normalizeIntro(defaultIntro);
+  const promptPayload = {
+    name: shortField(payload.name, 80),
+    firstName: shortField(payload.firstName, 40),
+    headline: shortField(payload.headline, 220),
+    heroText: shortBlock(payload.heroText, 380),
+    aboutText: shortBlock(payload.aboutText, 520),
+    currentExperienceText: shortBlock(payload.currentExperienceText, 420),
+    educationText: shortBlock(payload.educationText, 220)
   };
 
-  return [...variants].sort((a,b) => score(b) - score(a));
+  const systemPrompt = [
+    "You write short LinkedIn connection notes.",
+    `Start with this intro exactly: ${intro}`,
+    `Return exactly one note as plain text under ${MAX_NOTE_LENGTH} characters.`,
+    "Read the raw visible section text from the profile and infer one natural, specific detail to mention.",
+    "Prefer the clearest human detail from current experience text, about text, headline, or hero text.",
+    "Do not make rigid assumptions from institutions or organizations. A school, student group, or program is not automatically an employer.",
+    "Do not mention random institutions unless the provided text clearly makes them the relevant detail.",
+    "Do not invent details that are not clearly supported by the provided text.",
+    "Keep it short, natural, conversational, and specific.",
+    "Do not sound robotic, stiff, overly formal, or templated.",
+    "Do not write filler like 'I noticed your profile' or 'your journey in the field'.",
+    "Do not add multiple options, labels, quotes, emojis, hashtags, or meta commentary.",
+    "Good pattern: \"Hi, I'm Cooper, Boston College ’27, Engineering. Your work leading Mindsight caught my eye and I wanted to connect.\"",
+    "Good pattern: \"Hi, I'm Cooper, Boston College ’27, Engineering. I was interested to see your background in product design and wanted to connect.\"",
+    "Good pattern: \"Hi, I'm Cooper, Boston College ’27, Engineering. Saw your work at OpenAI on evals and wanted to connect.\""
+  ].join("\n");
+
+  return {
+    system: systemPrompt,
+    user: JSON.stringify(promptPayload, null, 2)
+  };
 }
 
-function fixAlumniClaims(s) {
-  let out = s || "";
-  out = out.replace(/\bfellow\s+([A-Za-z.&\s]+?)\s+alum(nus|na|ni)?\b/gi, "BC student reaching out to alumni");
-  out = out.replace(/\bas\s+(an?\s+)?alum(nus|na|ni)?\b/gi, "as a BC student");
-  out = out.replace(/\balum(nus|na|ni)?\s+of\b/gi, "student at");
-  return out;
+function friendlyErrorMessage(error, status) {
+  if (error === "NO_API_KEY") {
+    return "Add your API key in Settings to generate notes.";
+  }
+  if (error === "INSUFFICIENT_QUOTA") {
+    return "Your OpenAI billing or quota needs attention before notes can be generated.";
+  }
+  if (error === "OPENAI_HTTP_ERROR" && status === 401) {
+    return "Your API key was rejected. Update it in Settings and try again.";
+  }
+  if (error === "OPENAI_HTTP_ERROR" && status === 429) {
+    return "OpenAI rate limited the request. Try again in a moment.";
+  }
+  return "Couldn't generate a note right now. Try again.";
 }
 
-function fixSchoolAsEmployer(s) {
-  let out = s || "";
-  out = out.replace(/\b(intern(?:ing)?|work(?:ing)?)\s+at\s+[A-Za-z0-9&.,'()\s-]*(?:University|College|School|Institute|Academy)\b([,.;!?])?/gi,
-    (match, verb, punct = "") => {
-      const lower = verb.toLowerCase();
-      let replacement = lower.startsWith("intern") ? "interning with your team" : "working with your team";
-      if (/^[A-Z]/.test(verb)) {
-        replacement = replacement.charAt(0).toUpperCase() + replacement.slice(1);
-      }
-      return `${replacement}${punct || ""}`;
+async function loadSettings() {
+  const stored = await chrome.storage.sync.get(STORAGE_DEFAULTS);
+  return {
+    apiKey: cleanText(stored.apiKey),
+    defaultIntro: cleanText(stored.defaultIntro || DEFAULT_INTRO) || DEFAULT_INTRO
+  };
+}
+
+function normalizeIncomingPayload(payload = {}) {
+  return {
+    name: cleanText(payload.name),
+    firstName: cleanText(payload.firstName),
+    headline: cleanText(payload.headline),
+    heroText: cleanBlockText(payload.heroText),
+    aboutText: cleanBlockText(payload.aboutText),
+    currentExperienceText: cleanBlockText(payload.currentExperienceText),
+    educationText: cleanBlockText(payload.educationText)
+  };
+}
+
+async function waitForRequestWindow() {
+  const now = Date.now();
+  const wait = Math.max(0, RATE_LIMIT_WINDOW_MS - (now - lastRequestAt));
+  if (wait > 0) {
+    await new Promise((resolve) => setTimeout(resolve, wait));
+  }
+  lastRequestAt = Date.now();
+}
+
+async function requestChatCompletion({ apiKey, systemPrompt, userPrompt }) {
+  return fetch(`${OPENAI_API_BASE}/chat/completions`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey}`
+    },
+    body: JSON.stringify({
+      model: OPENAI_MODEL,
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userPrompt }
+      ],
+      n: 1,
+      temperature: 0.45,
+      top_p: 0.85,
+      presence_penalty: 0,
+      frequency_penalty: 0.1,
+      max_tokens: MAX_RESPONSE_TOKENS
+    })
+  });
+}
+
+async function parseOpenAIError(response) {
+  const rawText = await response.text().catch(() => "");
+  let parsed = null;
+
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {}
+
+  const status = response.status;
+  const apiMessage = cleanText(parsed?.error?.message || rawText || "");
+  const apiCode = cleanText(parsed?.error?.code || parsed?.error?.type || "");
+  const isNoQuota = status === 429 && /insufficient_quota/i.test(`${apiMessage} ${apiCode}`);
+
+  return {
+    error: isNoQuota ? "INSUFFICIENT_QUOTA" : "OPENAI_HTTP_ERROR",
+    status,
+    apiMessage
+  };
+}
+
+async function generateConnectionNote(payload) {
+  await waitForRequestWindow();
+
+  const { apiKey, defaultIntro } = await loadSettings();
+  if (!apiKey) {
+    return {
+      error: "NO_API_KEY",
+      message: friendlyErrorMessage("NO_API_KEY")
+    };
+  }
+
+  const fallbackNote = buildFallbackNote(defaultIntro, payload);
+  const { system, user } = buildPromptMessages({ defaultIntro, payload });
+
+  let response = await requestChatCompletion({
+    apiKey,
+    systemPrompt: system,
+    userPrompt: user
+  });
+
+  if (response.status === 429) {
+    await new Promise((resolve) => setTimeout(resolve, RATE_LIMIT_RETRY_MS));
+    response = await requestChatCompletion({
+      apiKey,
+      systemPrompt: system,
+      userPrompt: user
     });
-  out = out.replace(/\bstrong interest in\s+[A-Za-z0-9&.,'()\s-]*(?:University|College|School|Institute|Academy)\b/gi,
-    (match) => (/^[A-Z]/.test(match) ? "Strong interest in your team" : "strong interest in your team"));
-  return out;
-}
-
-function formatVariants(candidates, focus, profileSummary, informalityLevel, firstName, name, identityLine) {
-  let out = (candidates || []).filter(Boolean);
-  if (!out.length) return [];
-  out = preferByGuidance(out, focus, profileSummary);
-  return out.map(v => {
-    let body = stripLeadingGreeting(v);
-    body = stripIdentityLine(body, identityLine);
-    body = dedupePhrases(fixSchoolAsEmployer(fixAlumniClaims(body)));
-    return canonicalizeNote({ firstName, name, identityLine, body, informalityLevel });
-  });
-}
-
-// crude “detail” extractor from profileSummary as fallback
-function pickDetailFromSummary(summary) {
-  if (!summary) return "";
-  // prefer Experience bullet, then Role@Company patterns, then Activity
-  const exp = summary.match(/Experience bullet:\s*([^|]+)/i);
-  if (exp) return exp[1].trim();
-  const roleAt = summary.match(/Role:\s*([^|]+).*Company:\s*([^|]+)/i);
-  if (roleAt) return `${roleAt[1].trim()} at ${roleAt[2].trim()}`;
-  const act = summary.match(/Recent activity:\s*([^|]+)/i);
-  if (act) return act[1].trim();
-  const head = summary.match(/Headline:\s*([^|]+)/i);
-  if (head) return head[1].trim();
-  return "";
-}
-
-function templateBody({ company, includeCompany, companyInterestTemplate, profileSummary, detailHint }) {
-  const detail = (detailHint || pickDetailFromSummary(profileSummary) || "").replace(/\s+/g, " ").trim();
-  const companyLine = includeCompany && company
-    ? companyInterestTemplate.replace("{{company}}", company).replace(/\.$/, "")
-    : "";
-
-  const detailLine = detail
-    ? `Your ${detail.replace(/^your\s+/i, "").replace(/\.$/, "")} stood out`
-    : "";
-
-  return [companyLine, detailLine].filter(Boolean).join(" — ").trim() || "Good to connect";
-}
-
-// --- simple rate limit ---
-let lastCall = 0;
-
-const BAN_PHRASES = [
-  "so I can learn more",
-  "so I can learn more.",
-  "so I can learn more about",
-  "i'd love to connect and",
-  "i would love to connect and",
-  "i’d love to connect and",
-  "would love to connect and",
-  "i'd love to connect",
-  "i’d love to connect",
-  "connect so I can"
-];
-
-function dedupePhrases(s) {
-  // Remove repeated “connect” phrasing like “connect … connect”
-  let out = s.replace(/\b(connect)\b.*\b\1\b/gi, "$1");
-  // Remove banned phrases
-  BAN_PHRASES.forEach(p => {
-    const re = new RegExp(p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
-    out = out.replace(re, "");
-  });
-  // Clean leftover double spaces / stray punctuation
-  out = out.replace(/\s{2,}/g, " ");
-  out = out.replace(/\s+([,.;!?])/g, "$1");
-  out = out.replace(/[\s,–—-]+$/g, "").trim();
-  // Merge double hyphen artifacts
-  out = out.replace(/—\s*—/g, "—");
-  return out;
-}
-
-function polishAndClamp(str) {
-  const s = dedupePhrases((str || "").replace(/\s+/g, " ").trim());
-  if (s.length <= 200) return s;
-  // Keep full text visible for manual editing; rely on count indicator for >200 chars
-  return s;
-}
-
-function stripLeadingGreeting(s) {
-  return (s || "").replace(/^\s*(hi|hello|hey)\s+[^,]*,?\s*/i, "").trim();
-}
-
-function stripIdentityLine(s, identityLine) {
-  let out = s || "";
-  if (!out) return out;
-
-  if (identityLine) {
-    const esc = identityLine.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    out = out.replace(new RegExp("\\b" + esc + "\\b\\.?\\s*", "i"), "").trim();
   }
 
-  const selfIntroRe = /\b(i\s*(?:'|’)?m|i\s+am)\s+cooper\b[^.?!]*\b(boston\s+college|bc)\b[^.?!]*[.?!]?\s*/i;
-  out = out.replace(selfIntroRe, "").trim();
-
-  const firstSentenceRe = /^\s*(i\s*(?:'|’)?m|i\s+am)\s+cooper\b[^.?!]*[.?!]\s*/i;
-  out = out.replace(firstSentenceRe, "").trim();
-
-  return out;
-}
-
-function firstSentenceOnly(s) {
-  const text = String(s || "");
-  const match = text.match(/^[\s\S]*?[.?!](?=\s|$)/);
-  return (match ? match[0] : text).trim();
-}
-
-function sentenceClean(s) {
-  let out = (s || "").replace(/\s{2,}/g, " ").replace(/\s+([,.;!?])/g, "$1").trim();
-  if (out && !/[.?!]$/.test(out)) out += ".";
-  return out;
-}
-
-function pickClosing(level=7) {
-  const n = Math.max(1, Math.min(10, Math.round(level)));
-  let arr;
-  if (n <= 3) {
-    arr = [
-      "I would value the connection.",
-      "I appreciate your time.",
-      "I look forward to connecting."
-    ];
-  } else if (n <= 6) {
-    arr = [
-      "Looking forward to connecting.",
-      "Would love to learn more.",
-      "Appreciate your time."
-    ];
-  } else if (n <= 8) {
-    arr = [
-      "Looking forward to connecting soon.",
-      "Would love to swap stories.",
-      "Hope we can chat soon."
-    ];
-  } else {
-    arr = [
-      "Can't wait to connect.",
-      "Hope to learn more soon.",
-      "Catch you soon."
-    ];
+  if (!response.ok) {
+    const errorResult = await parseOpenAIError(response);
+    logError("http", errorResult.status, errorResult.apiMessage.slice(0, 240));
+    return {
+      error: errorResult.error,
+      status: errorResult.status,
+      message: friendlyErrorMessage(errorResult.error, errorResult.status)
+    };
   }
-  const choice = arr[Math.floor(Math.random() * arr.length)] || "Looking forward to connecting.";
-  return choice.replace(/[.]*$/, "").trim() + ".";
-}
 
-function canonicalizeNote({ firstName, name, identityLine, body, informalityLevel }) {
-  const greet = (firstName || name || "there").trim() || "there";
-  const greeting = `Hi ${greet},`;
-  const id = identityLine ? `${identityLine.replace(/[.]\s*$/, "")}.` : "";
-  const bodySentence = sentenceClean(firstSentenceOnly(body));
-  const closing = pickClosing(informalityLevel);
+  const data = await response.json();
+  const rawNote = data?.choices?.[0]?.message?.content || "";
+  const normalizedIntro = normalizeIntro(defaultIntro);
+  let note = normalizeGeneratedNote(rawNote, defaultIntro);
+  if (!note || note === normalizedIntro) {
+    note = fallbackNote;
+  }
 
-  let out = [greeting, id, bodySentence, closing].filter(Boolean).join(" ");
-  out = dedupePhrases(out);
-  out = polishAndClamp(out).trim();
-  out = out.replace(/[!?]+$/, "").trim();
-  if (!/[.]$/.test(out)) out += ".";
-  return out;
+  logInfo("note", note);
+  return { note };
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg.type !== "GENERATE_CONNECTION_NOTE") return;
+
   (async () => {
-    if (msg.type !== "GENERATE_NOTE_LLM") return;
-
-const WINDOW_MS = 800;
-const now = Date.now();
-const wait = Math.max(0, WINDOW_MS - (now - lastCall));
-if (wait > 0) await new Promise(r => setTimeout(r, wait));
-lastCall = Date.now();
-
-
-    const defaults = {
-      apiKey: "",
-      apiBase: "https://api.openai.com/v1",
-      model: "gpt-4o-mini",
-      identityLine: "I'm Cooper, Boston College ’27, Human-Centered Engineering.",
-      companyInterestTemplate: "Strong interest in {{company}}.",
-      tone: "neutral",
-      includeCompany: true
-    };
-    const cfg = await chrome.storage.sync.get(defaults);
-    const { apiKey, apiBase, model, identityLine, companyInterestTemplate, tone, includeCompany } = cfg;
-
-    const { name, firstName, company, profileSummary, detailHint, informalityLevel: informalityRaw, userGuidance } = msg.payload || {};
-    const informalityLevel = Number(informalityRaw) || 7;
-    let guidance = userGuidance || "";
-    if (guidance) {
-      guidance = guidance.replace(/\bbc\s+alum(nus|na|ni)?\b/gi, "BC alumni connection (sender is a current BC student)");
-    }
-    const toneActive = tone;
-    const focus = detectFocus(guidance);
-    const nameForGreeting = (firstName || name || "").trim();
-    console.log("[LN][recv]", {
-      name,
-      firstName: nameForGreeting,
-      company,
-      detailHint,
-      guidance: guidance ? guidance.slice(0, 120) : "",
-      informalityLevel
-    });
-
-    const { system, user } = buildMessages({
-      identityLine,
-      company,
-      includeCompany,
-      companyInterestTemplate,
-      tone: toneActive,
-      profileSummary,
-      name,
-      firstName: nameForGreeting,
-      userGuidance: guidance,
-      detailHint,
-      informalityLevel
-    });
-
-    console.log("[LN][prompt]", {
-      system: system.slice(0, 240),
-      user: user.slice(0, 240)
-    });
-
-    const fallbackBody = templateBody({ company, includeCompany, companyInterestTemplate, profileSummary, detailHint });
-
-    if (!apiKey) {
-      console.error("[LN] missing API key");
-      const fallbackVariants = formatVariants([fallbackBody], focus, profileSummary, informalityLevel, nameForGreeting, name, identityLine);
-      console.log("[LN][raw]", []);
-      console.log("[LN][variants]", fallbackVariants);
-      sendResponse({ error: "NO_API_KEY", fallback: fallbackVariants[0] || canonicalizeNote({ firstName: nameForGreeting, name, identityLine, body: fallbackBody, tone: toneActive }) });
-      return;
-    }
-
-    // tiny retry-on-429
-    const url = `${apiBase.replace(/\/+$/,"")}/chat/completions`;
-    async function callOnce() {
-      const r = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "Authorization": `Bearer ${apiKey}` },
-body: JSON.stringify({
-  model,
-  messages: [
-    { role: "system", content: system },
-    { role: "user", content: user }
-  ],
-  n: 3,
-temperature: 0.85,
-top_p: 0.95,
-presence_penalty: 0.3,
-frequency_penalty: 0.3
-})
-
-      });
-      return r;
-    }
-
     try {
-      let r = await callOnce();
-      if (r.status === 429) {
-        console.warn("[LN] 429 received; retrying once after backoff");
-        await new Promise(res => setTimeout(res, 900));
-        r = await callOnce();
-      }
-
-      if (!r.ok) {
-        const text = await r.text().catch(() => "");
-        let parsed = null;
-        try { parsed = JSON.parse(text); } catch {}
-        const status = r.status;
-        const apiMsg = parsed?.error?.message || text || "";
-        const apiCode = parsed?.error?.code || parsed?.error?.type || "";
-
-        // Detect OpenAI "insufficient_quota"
-        const isNoQuota = status === 429 && /insufficient_quota/i.test(apiMsg + " " + apiCode);
-
-        const payload = {
-          status,
-          body: (apiMsg || "").slice(0, 500),
-          variants: formatVariants([fallbackBody], focus, profileSummary, informalityLevel, nameForGreeting, name, identityLine)
-        };
-        console.log("[LN][raw]", []);
-        console.log("[LN][variants]", payload.variants);
-
-        if (isNoQuota) {
-          console.warn("[LN] OpenAI insufficient_quota (429)");
-          sendResponse({ error: "INSUFFICIENT_QUOTA", ...payload });
-          return;
-        }
-
-        console.error("[LN] HTTP error", status, (apiMsg || "").slice(0, 300));
-        sendResponse({ error: "OPENAI_HTTP_ERROR", ...payload });
-        return;
-      }
-
-      const data = await r.json();
-      const raw = (data?.choices || []).map(c => c.message?.content || "").filter(Boolean);
-      console.log("[LN][raw]", raw);
-      const candidates = raw.length
-        ? raw
-        : [ fallbackBody ];
-      const variants = formatVariants(candidates, focus, profileSummary, informalityLevel, nameForGreeting, name, identityLine);
-      console.log("[LN] guidance focus:", focus, variants);
-      console.log("[LN][variants]", variants);
-
-      sendResponse({ variants });
-    } catch (err) {
-      console.error("[LN] fetch failed", err);
-      const fallbackVariants = formatVariants([fallbackBody], focus, profileSummary, informalityLevel, nameForGreeting, name, identityLine);
-      console.log("[LN][raw]", []);
-      console.log("[LN][variants]", fallbackVariants);
+      const payload = normalizeIncomingPayload(msg.payload);
+      logInfo("worker-payload", payload);
+      sendResponse(await generateConnectionNote(payload));
+    } catch (error) {
+      logError("request", error);
       sendResponse({
-        error: "LLM_ERROR",
-        detail: String(err),
-        variants: fallbackVariants
+        error: "REQUEST_FAILED",
+        message: friendlyErrorMessage("REQUEST_FAILED")
       });
     }
   })();
+
   return true;
 });
