@@ -1,127 +1,161 @@
-# LinkedIn Note — AI-Assisted Connection Notes (Chrome Extension)
+# LinkedIn Note
 
-A **Manifest V3** Chrome extension that reads visible data from a LinkedIn profile and generates concise, context-aware connection notes directly in-tab using the OpenAI API. Designed for speed, privacy, and simplicity — everything runs client-side with no external database or automation.
+LinkedIn Note is a minimal Manifest V3 Chrome extension that drafts one concise LinkedIn connection note directly on profile pages using the OpenAI API. It reads a small set of visible profile sections, generates one short note that starts with your saved intro, and leaves the final send action to the user.
 
----
+## Why This Exists
 
-## Features
+Writing a thoughtful LinkedIn connection request is usually a small task, but it still requires reading the profile, picking one relevant detail, and phrasing a note that sounds natural. This project keeps that workflow lightweight: it surfaces a compact in-tab panel, generates one clean draft, and avoids turning the experience into a prompt playground or bulk automation tool.
 
-* **In-tab UI:** Floating “Note” panel on LinkedIn profile pages with `Generate`, `Copy`, and tone options.
-* **DOM Extraction:** Parses visible profile sections (headline, experience, education, skills, recent activity).
-* **AI Integration:** Calls an OpenAI-compatible endpoint (e.g., `gpt-4o-mini`) through a background service worker.
-* **Guidance Input:** Users can provide persistent custom instructions (“Focus on BC alumni,” “Mention awards,” etc.).
-* **Tone Control:** Friendly / Neutral / Formal modes for stylistic variation.
-* **Privacy-first:** No bulk scraping, automation, or server storage — all data handled locally.
-* **Offline / Quota Fallback:** Local template generation if API call fails or quota is exceeded.
-* **Clipboard Support:** One-click copy with fallback for restricted clipboard environments.
+## Current Feature Set
 
----
+- Works on LinkedIn profile pages only.
+- Injects a floating `Note` chip that opens a compact in-tab panel.
+- Generates one connection note at a time.
+- Lets the user regenerate the note or copy it.
+- Stores only an OpenAI API key and a persistent `Default Intro` in settings.
+- Uses visible profile text from the hero, about, and current experience areas as generation context.
+- Runs entirely client-side apart from the OpenAI API request.
 
-## Architecture Overview
+## How It Works
 
+1. Open a LinkedIn profile page.
+2. Click the floating `Note` chip.
+3. The content script extracts a few visible text sections from the page.
+4. The service worker sends those section texts plus the saved intro to OpenAI.
+5. The extension returns one short note in the panel.
+6. Click `Copy` and paste the note into LinkedIn manually.
+
+## Current UX
+
+- LinkedIn profile pages only
+- Floating `Note` chip
+- One generated note box
+- `Generate`
+- `Copy`
+
+The extension does not auto-send messages, auto-connect, or perform bulk actions.
+
+## Settings
+
+The options page exposes only:
+
+- `API Key`
+- `Default Intro`
+
+Example `Default Intro`:
+
+```text
+Hi, I'm Cooper, Boston College ’27, Engineering.
 ```
+
+That intro is persisted with `chrome.storage.sync` and used at the start of every generated note.
+
+## Extraction Strategy
+
+The scraper is intentionally section-based rather than heavily structured.
+
+It primarily reads:
+
+- `name`
+- `firstName`
+- `headline`
+- `heroText`
+- `aboutText`
+- `currentExperienceText`
+- optional supporting `educationText`
+
+Instead of forcing a rigid `role/company/bullet` model up front, the extension captures a few high-signal visible text blocks and lets the model infer the most relevant detail to mention. This keeps the scraper narrower and reduces brittle assumptions from LinkedIn’s DOM.
+
+## Generation Strategy
+
+- The service worker receives the extracted section text plus the saved intro.
+- The prompt asks the model to choose one natural, specific detail from the provided text.
+- The generated note starts with the saved intro.
+- The result is normalized into one concise note for display.
+- If the model response is weak, the extension falls back to a deterministic short note built from the same extracted text.
+
+The intended output style is short, natural, and specific, not robotic or overly formal.
+
+## Repo Structure
+
+```text
 manifest.json
-├── src/
-│   ├── content.js          ← injects panel + extracts DOM fields
-│   ├── heuristics.js       ← parsing and prioritization logic
-│   ├── service_worker.js   ← API communication, prompt building, post-processing
-│   └── inject.css          ← panel styling
-├── options/
-│   ├── options.html
-│   └── options.js          ← API key/model/identity/tone/guidance persistence
-├── popup/
-│   └── popup.html          ← simple launcher
-└── README.md
+options/
+  options.html        Options page UI
+  options.js          Settings persistence
+popup/
+  popup.html          Minimal launcher with settings link
+src/
+  content.js          In-tab panel lifecycle and generation flow
+  heuristics.js       Raw section-text extraction on LinkedIn profile pages
+  inject.css          Injected panel styles
+  service_worker.js   OpenAI request flow, prompt building, note cleanup
+README.md
+LICENSE
 ```
 
-### **Data Flow**
+## Installation
 
-1. User opens a LinkedIn profile.
-2. `content.js` extracts relevant info and injects the floating panel.
-3. Clicking **Generate** sends extracted data + user guidance to the service worker.
-4. Service worker builds a compact JSON payload → OpenAI API → returns 1–3 drafts.
-5. Drafts are shown inline; user can cycle tone or regenerate.
-6. **Copy** button writes the chosen draft to clipboard.
+1. Clone or download this repository.
+2. Open Chrome and go to `chrome://extensions`.
+3. Turn on `Developer mode`.
+4. Click `Load unpacked`.
+5. Select the project folder.
+6. Open a LinkedIn profile page and use the `Note` chip.
 
----
+## Local Setup
 
-## Installation (Developer Mode)
+1. Load the unpacked extension in Chrome.
+2. Open the extension options page.
+3. Add your OpenAI API key.
+4. Set your preferred `Default Intro`.
+5. Navigate to a LinkedIn profile page and generate a note.
 
-1. Clone or download this repository:
+## Privacy, Safety, and Constraints
 
-   ```bash
-   git clone https://github.com/<your-username>/linkedin-note.git
-   ```
-2. Open Chrome → `chrome://extensions`
-3. Toggle **Developer Mode** (top right)
-4. Click **Load Unpacked** → select the `linkedin-note` folder
-5. Open a LinkedIn profile → click the **Note** chip to start generating
+- User-triggered only
+- Reads visible content only
+- No auto-connect or auto-send behavior
+- No bulk scraping or background crawling
+- No external database or hosted backend
+- API key and settings are stored locally with `chrome.storage.sync`
+- Profile content is only sent to OpenAI when the user generates a note
 
----
+## Architecture Flow
 
-## Configuration
+### Content scripts
 
-1. Click the extension icon → **Options**
-2. Enter:
+- `src/heuristics.js` extracts raw visible text from a small set of relevant profile sections.
+- `src/content.js` injects the chip/panel UI, handles panel state, and sends generation requests.
 
-   * **API Base:** `https://api.openai.com/v1`
-   * **Model:** `gpt-4o-mini` (or another compatible model)
-   * **API Key:** (keep private — stored locally via `chrome.storage`)
-   * **Identity line:** e.g. “I'm Cooper, Boston College ’27, Human-Centered Engineering.”
-   * **Company interest template:** “Strong interest in {{company}}.”
-3. Adjust tone and company interest preferences as desired.
+### Background worker
 
----
+- `src/service_worker.js` loads settings, builds the prompt, calls OpenAI, normalizes the response, and returns one note.
 
-## Prompt Structure
+### UI
 
-Each request sends a minimal JSON payload like:
-
-```json
-{
-  "name": "Alex",
-  "company": "OpenAI",
-  "headline": "Product Manager, Applied Research",
-  "detail": "red-teaming multimodal models",
-  "guidance": "Highlight BC alumni connection if relevant"
-}
-```
-
-### **System Prompt Highlights**
-
-* Output ≤ 200 characters
-* No emojis, no calls-to-action
-* Include identity line verbatim
-* Reference exactly one concrete profile detail
-* Natural tone (no forced closing phrases)
-
----
-
-## Tech Stack
-
-* Chrome Manifest V3
-* JavaScript (ES6)
-* DOM APIs / MutationObserver
-* OpenAI API (Chat Completions)
-* `chrome.storage.sync`
-* Clipboard API
-* HTML + CSS (Shadow DOM-safe styling)
-
----
-
-## Compliance & Privacy
-
-* Operates only on user-opened pages
-* Reads visible content only
-* No automation of clicks, invites, or bulk actions
-* No remote database — everything stays local
-* API key and settings stored via `chrome.storage.sync`
-
----
+- `src/inject.css` styles the floating chip and compact note panel.
+- `options/options.html` and `options/options.js` provide the settings page.
 
 ## Development Notes
 
-* Works best on `/in/` profile URLs.
-* If the panel doesn’t appear after navigating within LinkedIn (SPA routing), reload the page.
-* Use `chrome://extensions → Inspect views (service worker)` for logs (`[LN]` prefix).
-* Ensure billing is attached to your OpenAI key to avoid 429 (insufficient_quota) errors.
+- The extension is designed for LinkedIn profile URLs under `/in/`.
+- LinkedIn is a dynamic SPA, so selector maintenance may be needed if their DOM changes.
+- Lower sections may require a short scroll or a quick retry if LinkedIn has not rendered them yet.
+- Service worker logs can be inspected from `chrome://extensions`.
+
+## Current Limitations
+
+- Requires a user-supplied OpenAI API key.
+- Relies on visible profile content and LinkedIn’s current DOM structure.
+- Drafts the note only; the user still copies and pastes it manually.
+
+## Possible Future Improvements
+
+- Add lightweight DOM snapshot fixtures for scraper regression testing.
+- Add stronger end-to-end verification around LinkedIn route changes and note generation.
+- Improve packaging and release docs for Chrome Web Store preparation.
+
+## License
+
+This project is licensed under the MIT License. See [LICENSE](LICENSE).
