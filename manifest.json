@@ -1,13 +1,16 @@
 {
   "manifest_version": 3,
-  "name": "LinkedIn Note (Cooper)",
-  "version": "0.0.1",
-  "description": "In-tab connection note helper (user-triggered).",
-  "permissions": ["storage", "activeTab", "scripting", "clipboardWrite"],
-  "host_permissions": [
-    "https://www.linkedin.com/*",
-    "https://api.openai.com/*"
-  ],
+  "name": "LinkedIn Note",
+  "version": "0.1.0",
+  "description": "In-tab connection note helper for LinkedIn profiles (user-triggered).",
+  "permissions": ["storage", "clipboardWrite"],
+  "host_permissions": ["https://api.openai.com/*"],
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
   "background": { "service_worker": "src/service_worker.js" },
   "action": { "default_popup": "popup/popup.html" },
   "options_page": "options/options.html",

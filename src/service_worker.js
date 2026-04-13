@@ -1,7 +1,7 @@
 const LOG_PREFIX = "[LN]";
 const OPENAI_API_BASE = "https://api.openai.com/v1";
 const OPENAI_MODEL = "gpt-4o-mini";
-const DEFAULT_INTRO = "Hi, I'm Cooper, Boston College ’27, Engineering.";
+const DEFAULT_INTRO = "Hi, I'd like to connect.";
 const MAX_NOTE_LENGTH = 220;
 const MAX_RESPONSE_TOKENS = 90;
 const RATE_LIMIT_WINDOW_MS = 250;

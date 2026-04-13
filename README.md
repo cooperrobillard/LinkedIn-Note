@@ -45,7 +45,7 @@ The options page exposes only:
 Example `Default Intro`:
 
 ```text
-Hi, I'm Cooper, Boston College ’27, Engineering.
+Hi, I'm [Your Name], [School/Company], [Role].
 ```
 
 That intro is persisted with `chrome.storage.sync` and used at the start of every generated note.

@@ -1,4 +1,4 @@
-const DEFAULT_INTRO = "Hi, I'm Cooper, Boston College ’27, Engineering.";
+const DEFAULT_INTRO_PLACEHOLDER = "Hi, I'm [Your Name], [School/Company], [Role].";
 
 const SETTINGS_DEFAULTS = {
   apiKey: "",
@@ -17,7 +17,7 @@ const LEGACY_STORAGE_KEYS = [
 ];
 
 function resolveStoredIntro(settings = {}) {
-  return (settings.defaultIntro || settings.identityLine || DEFAULT_INTRO).trim();
+  return (settings.defaultIntro || settings.identityLine || "").trim();
 }
 
 function createStatusController(statusEl) {
@@ -44,7 +44,7 @@ function createStatusController(statusEl) {
   const status = createStatusController(statusEl);
   const storedSettings = await chrome.storage.sync.get(SETTINGS_DEFAULTS);
 
-  defaultIntroInput.placeholder = DEFAULT_INTRO;
+  defaultIntroInput.placeholder = DEFAULT_INTRO_PLACEHOLDER;
   apiKeyInput.value = storedSettings.apiKey || "";
   defaultIntroInput.value = resolveStoredIntro(storedSettings);
 
@@ -55,7 +55,7 @@ function createStatusController(statusEl) {
     try {
       await chrome.storage.sync.set({
         apiKey: apiKeyInput.value.trim(),
-        defaultIntro: defaultIntroInput.value.trim() || DEFAULT_INTRO
+        defaultIntro: defaultIntroInput.value.trim()
       });
 
       await chrome.storage.sync.remove(LEGACY_STORAGE_KEYS);
