@@ -1,10 +1,10 @@
-# LinkedIn Note
+# Connection Note Draft
 
-LinkedIn Note is a minimal Manifest V3 Chrome extension that drafts one concise LinkedIn connection note directly on profile pages using the OpenAI API. It reads a small set of visible profile sections, generates one short note that starts with your saved intro, and leaves the final send action to the user.
+Connection Note Draft is a minimal Manifest V3 Chrome extension that drafts one concise connection note from a LinkedIn profile page using the OpenAI API. It reads a small set of visible profile sections, generates one short note that starts with your saved intro, and leaves the final send action to the user.
 
 ## Why This Exists
 
-Writing a thoughtful LinkedIn connection request is usually a small task, but it still requires reading the profile, picking one relevant detail, and phrasing a note that sounds natural. This project keeps that workflow lightweight: it surfaces a compact in-tab panel, generates one clean draft, and avoids turning the experience into a prompt playground or bulk automation tool.
+Writing a thoughtful connection request is usually a small task, but it still requires reading the profile, picking one relevant detail, and phrasing a note that sounds natural. This project keeps that workflow lightweight: it surfaces a compact in-tab panel, generates one clean draft, and avoids turning the experience into a prompt playground or bulk automation tool.
 
 ## Current Feature Set
 
@@ -23,7 +23,7 @@ Writing a thoughtful LinkedIn connection request is usually a small task, but it
 3. The content script extracts a few visible text sections from the page.
 4. The service worker sends those section texts plus the saved intro to OpenAI.
 5. The extension returns one short note in the panel.
-6. Click `Copy` and paste the note into LinkedIn manually.
+6. Click `Copy` and paste the note manually if you want to use it.
 
 ## Current UX
 
@@ -64,7 +64,7 @@ It primarily reads:
 - `currentExperienceText`
 - optional supporting `educationText`
 
-Instead of forcing a rigid `role/company/bullet` model up front, the extension captures a few high-signal visible text blocks and lets the model infer the most relevant detail to mention. This keeps the scraper narrower and reduces brittle assumptions from LinkedIn’s DOM.
+Instead of forcing a rigid `role/company/bullet` model up front, the extension captures a few high-signal visible text blocks and lets the model infer the most relevant detail to mention. This keeps the scraper narrower and reduces brittle assumptions from the current page DOM.
 
 ## Generation Strategy
 
@@ -87,7 +87,7 @@ popup/
   popup.html          Minimal launcher with settings link
 src/
   content.js          In-tab panel lifecycle and generation flow
-  heuristics.js       Raw section-text extraction on LinkedIn profile pages
+  heuristics.js       Raw section-text extraction on profile pages
   inject.css          Injected panel styles
   service_worker.js   OpenAI request flow, prompt building, note cleanup
 README.md
@@ -140,20 +140,20 @@ LICENSE
 ## Development Notes
 
 - The extension is designed for LinkedIn profile URLs under `/in/`.
-- LinkedIn is a dynamic SPA, so selector maintenance may be needed if their DOM changes.
-- Lower sections may require a short scroll or a quick retry if LinkedIn has not rendered them yet.
+- The site is a dynamic SPA, so selector maintenance may be needed if the DOM changes.
+- Lower sections may require a short scroll or a quick retry if the page has not rendered them yet.
 - Service worker logs can be inspected from `chrome://extensions`.
 
 ## Current Limitations
 
 - Requires a user-supplied OpenAI API key.
-- Relies on visible profile content and LinkedIn’s current DOM structure.
+- Relies on visible profile content and the current page DOM structure.
 - Drafts the note only; the user still copies and pastes it manually.
 
 ## Possible Future Improvements
 
 - Add lightweight DOM snapshot fixtures for scraper regression testing.
-- Add stronger end-to-end verification around LinkedIn route changes and note generation.
+- Add stronger end-to-end verification around profile route changes and note generation.
 - Improve packaging and release docs for Chrome Web Store preparation.
 
 ## License

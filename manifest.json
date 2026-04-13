@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "LinkedIn Note",
-  "version": "0.1.0",
-  "description": "In-tab connection note helper for LinkedIn profiles (user-triggered).",
+  "name": "Connection Note Draft",
+  "version": "0.1.1",
+  "description": "Draft one short connection note from the profile page you're viewing.",
   "permissions": ["storage", "clipboardWrite"],
   "host_permissions": ["https://api.openai.com/*"],
   "icons": {
