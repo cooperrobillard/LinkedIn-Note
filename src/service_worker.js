@@ -55,10 +55,6 @@ function blockLines(value = "") {
     .filter(Boolean);
 }
 
-function escapeRegExp(value = "") {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 function normalizeIntro(intro = "") {
   const fallbackIntro = DEFAULT_INTRO.replace(/[.!?]+$/g, "");
   const baseIntro = cleanText(intro || DEFAULT_INTRO).replace(/[.!?]+$/g, "").trim() || fallbackIntro;
@@ -102,18 +98,60 @@ function dedupePhrases(value = "") {
     .trim();
 }
 
+function normalizeComparisonToken(value = "") {
+  return String(value || "")
+    .replace(/[\u2018\u2019\u201B\u2032\u00B4`]/g, "'")
+    .replace(/[\u201C\u201D]/g, "\"")
+    .replace(/['"]/g, "")
+    .toLowerCase()
+    .trim();
+}
+
+function tokenizeForPrefixMatch(value = "") {
+  const tokens = [];
+  const pattern = /[\p{L}\p{N}'"\u2018\u2019\u201B\u2032\u00B4`]+/gu;
+
+  for (const match of String(value || "").matchAll(pattern)) {
+    const raw = match[0] || "";
+    const normalized = normalizeComparisonToken(raw);
+    if (!normalized) continue;
+
+    const start = match.index ?? 0;
+    tokens.push({
+      normalized,
+      end: start + raw.length
+    });
+  }
+
+  return tokens;
+}
+
+function stripRepeatedIntroPrefix(value = "", intro = "") {
+  const introTokens = tokenizeForPrefixMatch(stripTrailingPunctuation(intro));
+  if (!introTokens.length) return cleanText(value);
+
+  let remaining = cleanText(value);
+  while (remaining) {
+    const noteTokens = tokenizeForPrefixMatch(remaining);
+    if (noteTokens.length < introTokens.length) break;
+
+    const matchesIntro = introTokens.every((token, index) => noteTokens[index]?.normalized === token.normalized);
+    if (!matchesIntro) break;
+
+    const cutoff = noteTokens[introTokens.length - 1].end;
+    remaining = remaining
+      .slice(cutoff)
+      .replace(/^[\s"'“”‘’`.,;:!?()[\]{}\-–—]+/, "")
+      .trim();
+  }
+
+  return cleanText(remaining);
+}
+
 function normalizeGeneratedNote(raw = "", defaultIntro = "") {
   const intro = normalizeIntro(defaultIntro);
-  const introStem = intro.replace(/[.!?]+$/g, "");
-  const introPatterns = [
-    new RegExp(`^${escapeRegExp(intro)}\\s*`, "i"),
-    new RegExp(`^${escapeRegExp(introStem)}[.!?]?\\s*`, "i")
-  ];
-
   let body = cleanText(stripLeadingGreeting(stripLeadingLabel(stripWrappingQuotes(raw))));
-  for (const pattern of introPatterns) {
-    body = body.replace(pattern, "").trim();
-  }
+  body = stripRepeatedIntroPrefix(body, intro);
 
   if (body) body = body.replace(/^[a-z]/, (match) => match.toUpperCase());
 
@@ -241,9 +279,9 @@ function buildPromptMessages({ defaultIntro, payload }) {
     "Do not sound robotic, stiff, overly formal, or templated.",
     "Do not write filler like 'I noticed your profile' or 'your journey in the field'.",
     "Do not add multiple options, labels, quotes, emojis, hashtags, or meta commentary.",
-    "Good pattern: \"Hi, I'm Cooper, Boston College ’27, Engineering. Your work leading Mindsight caught my eye and I wanted to connect.\"",
-    "Good pattern: \"Hi, I'm Cooper, Boston College ’27, Engineering. I was interested to see your background in product design and wanted to connect.\"",
-    "Good pattern: \"Hi, I'm Cooper, Boston College ’27, Engineering. Saw your work at OpenAI on evals and wanted to connect.\""
+    "Good body after the intro: \"Your work leading Mindsight caught my eye and I wanted to connect.\"",
+    "Good body after the intro: \"I was interested to see your background in product design and wanted to connect.\"",
+    "Good body after the intro: \"Saw your work at OpenAI on evals and wanted to connect.\""
   ].join("\n");
 
   return {
